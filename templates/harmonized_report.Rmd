@@ -30,6 +30,7 @@ params:
   outlier_sd: 3
   outlier_distance_screen: FALSE
   outlier_robust_crit: 6
+  cluster_bic_min: 10            # flag 2 MDS clusters when BIC(2) - BIC(1) >= this
   test_bimodal: FALSE
   max_missing: 0.5
   n_boot: 1000
@@ -126,14 +127,6 @@ stopifnot(identical(rownames(numericMeta), colnames(cleanDat.neat)))
 cat(sprintf("\ncleanDat.neat: %d features x %d samples\n", nrow(cleanDat.neat), ncol(cleanDat.neat)))
 ```
 
-```{r mds.in, fig.cap = "MDS of the harmonized matrix, by group and by batch."}
-qc_figure("MDS_harmonized_input", function() {
-  op <- par(mfrow = c(1, if (nzchar(p$batch_col)) 2 else 1)); on.exit(par(op))
-  plot_mds_samples(cleanDat.neat, numericMeta, "PreProcGroup", "By group")
-  if (nzchar(p$batch_col)) plot_mds_samples(cleanDat.neat, numericMeta, p$batch_col, "By batch")
-}, qc_dir, width = if (nzchar(p$batch_col)) 12 else 8, height = 6)
-```
-
 ## Sample outliers
 
 ```{r outliers}
@@ -181,12 +174,39 @@ cleanDat.base <- cleanDat.neat.PostSampOut[setdiff(miss_res$keep, bimodal_featur
 cat(sprintf("Features carried into regression: %d\n", nrow(cleanDat.base)))
 ```
 
-```{r mds.post, fig.cap = "MDS after outlier removal and feature checks."}
-qc_figure("MDS_post_outlier", function() {
-  op <- par(mfrow = c(1, if (nzchar(p$batch_col)) 2 else 1)); on.exit(par(op))
-  plot_mds_samples(cleanDat.base, numericMeta.PostSampOut, "PreProcGroup", "By group")
-  if (nzchar(p$batch_col)) plot_mds_samples(cleanDat.base, numericMeta.PostSampOut, p$batch_col, "By batch")
-}, qc_dir, width = if (nzchar(p$batch_col)) 12 else 8, height = 6)
+```{r bimodal.hist, eval = isTRUE(params$test_bimodal), fig.width = 11, fig.height = 7, fig.cap = "Bimodal features (first 6); all in QC/bimodal_feature_histograms.pdf."}
+bh_by <- if (nzchar(p$batch_col)) p$batch_col else "PreProcGroup"
+bimodal_histograms(cleanDat.neat.PostSampOut, bimodal_tbl, qc_dir,
+                   by = setNames(as.character(numericMeta.PostSampOut[[bh_by]]), rownames(numericMeta.PostSampOut)))
+```
+
+## Sample MDS and cluster check
+
+Both use the assays carried into regression (after missingness and, if tested, bimodal removal), since bimodal assays commonly drive MDS clustering.
+
+```{r mds.prepost, fig.width = 12, fig.height = if (nzchar(params$batch_col)) 11 else 6, fig.cap = "MDS before (left; removed outliers ringed in red) and after (right) outlier removal; second row by batch."}
+qc_figure("MDS_pre_vs_post_outlier", function() plot_mds_pre_post(cleanDat.neat[rownames(cleanDat.base), , drop = FALSE], cleanDat.base,
+                                                                  numericMeta, names(outliers)[outliers], p$batch_col),
+          qc_dir, width = 12, height = if (nzchar(p$batch_col)) 11 else 6)
+```
+
+Gaussian mixture on the post-outlier MDS (dims 1-2), one cluster vs two.
+
+```{r cluster.check, fig.width = 8, fig.height = 7}
+clus <- run_cluster_check(cleanDat.base, numericMeta.PostSampOut, p$cluster_bic_min, qc_dir,
+                          crosstab_cols = c("PreProcGroup", p$batch_col, p$sex_col))
+if (isTRUE(clus$cc$clustered)) numericMeta.PostSampOut$mdsCluster <- clus$cc$cluster[rownames(numericMeta.PostSampOut)]
+if (!is.null(clus$warning)) notes <- c(notes, clus$warning)
+if (isTRUE(clus$cc$clustered) && !is.null(dd$pairs) && p$duplicate_mode == "keep_all") {
+  pr <- strsplit(dd$pairs$samples, "; ")
+  same <- vapply(pr, function(m) { k <- clus$cc$cluster[intersect(m, names(clus$cc$cluster))]; if (length(k) < 2) NA else length(unique(k)) == 1 }, logical(1))
+  cat(sprintf("\nRepeated samples in the same cluster in every measurement: %d of %d\n", sum(same, na.rm = TRUE), sum(!is.na(same))))
+}
+```
+
+```{r cluster.callout, results = "asis"}
+if (isTRUE(clus$cc$clustered)) cat("\n> **Warning: clustering detected.**", clus$warning,
+  "Cluster labels are in `numericMeta.PostSampOut$mdsCluster`; the t-tests are in `-pre-proc/cluster_driver_ttests.csv`.\n")
 ```
 
 ## Covariates
@@ -268,6 +288,7 @@ invisible(file.copy(p$traits_file, file.path(run_dir, "-traits", paste0("input_"
 if (!is.null(ol)) utils::write.csv(ol$table, file.path(run_dir, "-pre-proc", "sample_outliers.csv"), row.names = FALSE)
 if (!is.null(dd$pairs)) utils::write.csv(dd$pairs, file.path(run_dir, "-pre-proc", "repeated_samples.csv"), row.names = FALSE)
 if (!is.null(bimodal_tbl)) utils::write.csv(bimodal_tbl, file.path(run_dir, "-pre-proc", "bimodal_test.csv"), row.names = FALSE)
+write_cluster_outputs(clus, run_dir)
 utils::write.csv(coefmat, file.path(run_dir, "-pre-proc", "regression_coefficients.csv"))
 masterQC <- build_master_qc_harmonized(featData, cleanDat.neat.PostSampOut, numericMeta.PostSampOut, miss_res, bimodal_tbl)
 utils::write.csv(masterQC, file.path(run_dir, "-pre-proc", "masterQC.csv"), row.names = FALSE)

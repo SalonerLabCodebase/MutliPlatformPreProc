@@ -31,6 +31,7 @@ params:
   outlier_sd: 3
   outlier_distance_screen: FALSE
   outlier_robust_crit: 6
+  cluster_bic_min: 10            # flag 2 MDS clusters when BIC(2) - BIC(1) >= this
   plate_correct: FALSE
   n_boot: 1000
   n_cores: 1
@@ -175,10 +176,6 @@ qc_figure("outlier_connectivity", function() {
 }, qc_dir)
 ```
 
-```{r mds.post, fig.cap = "MDS of study samples after outlier removal."}
-qc_figure("MDS_post_outlier", function() plot_mds_wells(ds, paste(p$project_name, "- after outlier removal"), samples = post), qc_dir)
-```
-
 ## Bimodal features
 
 ```{r bimodal}
@@ -189,6 +186,35 @@ n_gmm_fail <- sum(is.na(bimodal_tbl$GMMComponents) & !is.na(bimodal_tbl$DipPValu
 if (n_gmm_fail) warning(n_gmm_fail, " features: the mixture-model fit failed, so they were not tested for bimodality.")
 if (length(bimodal_features)) cat(" ", paste(head(bimodal_features, 100), collapse = ", "), "\n")
 cleanDat.base <- cleanDat.neat.PostSampOut[!rownames(cleanDat.neat.PostSampOut) %in% bimodal_features, , drop = FALSE]
+```
+
+```{r bimodal.hist, fig.width = 11, fig.height = 7, fig.cap = "Bimodal features (first 6), CTL vs Case; all in QC/bimodal_feature_histograms.pdf."}
+bimodal_histograms(cleanDat.neat.PostSampOut, bimodal_tbl, qc_dir,
+                   by = setNames(numericMeta.PostSampOut$PreProcGroup, rownames(numericMeta.PostSampOut)))
+```
+
+## Sample MDS and cluster check
+
+Both use the assays left after bimodal removal, since bimodal assays commonly drive MDS clustering.
+
+```{r mds.prepost, fig.width = 12, fig.height = 6, fig.cap = "MDS of study samples (bimodal assays removed) before (left; removed outliers ringed in red) and after (right) outlier removal."}
+qc_figure("MDS_pre_vs_post_outlier", function() plot_mds_pre_post(cleanDat.neat[rownames(cleanDat.base), , drop = FALSE], cleanDat.base,
+                                                                  numericMeta, names(outliers)[outliers]),
+          qc_dir, width = 12, height = 6)
+```
+
+Gaussian mixture on the post-outlier MDS (dims 1-2), one cluster vs two.
+
+```{r cluster.check, fig.width = 8, fig.height = 7}
+clus <- run_cluster_check(cleanDat.base, numericMeta.PostSampOut, p$cluster_bic_min, qc_dir,
+                          crosstab_cols = c("PreProcGroup", "PlateID.expr", p$sex_col))
+if (isTRUE(clus$cc$clustered)) numericMeta.PostSampOut$mdsCluster <- clus$cc$cluster[rownames(numericMeta.PostSampOut)]
+if (!is.null(clus$warning)) notes <- c(notes, clus$warning)
+```
+
+```{r cluster.callout, results = "asis"}
+if (isTRUE(clus$cc$clustered)) cat("\n> **Warning: clustering detected.**", clus$warning,
+  "Cluster labels are in `numericMeta.PostSampOut$mdsCluster`; the t-tests are in `-pre-proc/cluster_driver_ttests.csv`.\n")
 ```
 
 ```{r plate, eval = isTRUE(params$plate_correct)}
@@ -298,6 +324,7 @@ utils::write.csv(numericMeta.PostSampOut, file.path(run_dir, "-traits", "numeric
 invisible(file.copy(p$traits_file, file.path(run_dir, "-traits", paste0("input_", basename(p$traits_file))), overwrite = TRUE))   # copy, never move, the input
 utils::write.csv(ol$table, file.path(run_dir, "-pre-proc", "sample_outliers.csv"), row.names = FALSE)
 utils::write.csv(bimodal_tbl, file.path(run_dir, "-pre-proc", "bimodal_test.csv"), row.names = FALSE)
+write_cluster_outputs(clus, run_dir)
 utils::write.csv(coefmat, file.path(run_dir, "-pre-proc", "regression_coefficients.csv"))
 masterQC <- build_master_qc(ds, ref, bimodal_tbl, lod_res, sn_res, p$platform)
 utils::write.csv(masterQC, file.path(run_dir, "-pre-proc", "masterQC.csv"), row.names = FALSE)

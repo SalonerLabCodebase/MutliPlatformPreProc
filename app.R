@@ -83,6 +83,7 @@ ui <- fluidPage(
       checkboxInput("drop_qc_fail", "Drop wells that failed platform sample QC", TRUE)),
       numericInput("outlier_sd", "Outlier cutoff: connectivity z below minus", 3, min = 1, step = 0.5),
       checkboxInput("outlier_distance_screen", "Also flag outliers by distance from centroid / top PCs (robust z > 6)", FALSE),
+      numericInput("cluster_bic_min", "MDS cluster check: flag two clusters when BIC(2 clusters) - BIC(1) is at least", 10, min = 0, step = 2),
       conditionalPanel("input.input_mode == 'raw'",
         checkboxInput("plate_correct", "Regress out plate (control/case difference protected)", FALSE)),
       fluidRow(column(4, numericInput("n_boot", "Bootstrap resamples", 1000, min = 10, step = 100)),
@@ -248,7 +249,7 @@ server <- function(input, output, session) {
          batch_col = input$batch_col %||% "", pair_col = input$pair_col %||% "",
          duplicate_mode = if (nzchar(input$pair_col %||% "")) input$duplicate_mode %||% "keep_all" else "keep_all",
          keep_batch = input$keep_batch %||% "", run_outliers = input$run_outliers, outlier_sd = input$outlier_sd,
-         outlier_distance_screen = input$outlier_distance_screen, test_bimodal = input$test_bimodal,
+         outlier_distance_screen = input$outlier_distance_screen, cluster_bic_min = input$cluster_bic_min %||% 10, test_bimodal = input$test_bimodal,
          max_missing = input$max_missing, n_boot = input$n_boot, n_cores = input$n_cores, seed = input$seed,
          fixes_file = path.expand(input$fixes_file), functions_file = fn_file))
     list(project_name = input$project_name, platform = input$platform, tissue = input$tissue,
@@ -261,7 +262,7 @@ server <- function(input, output, session) {
          drop_qc_fail = input$drop_qc_fail, olink_npx = input$olink_npx, use_fixed_lod = input$use_fixed_lod,
          fixed_lod_file = path.expand(input$fixed_lod_file), lod_cutoff = input$lod_cutoff,
          sn_crit = input$sn_crit, outlier_sd = input$outlier_sd,
-         outlier_distance_screen = input$outlier_distance_screen, plate_correct = input$plate_correct,
+         outlier_distance_screen = input$outlier_distance_screen, cluster_bic_min = input$cluster_bic_min %||% 10, plate_correct = input$plate_correct,
          n_boot = input$n_boot, n_cores = input$n_cores, seed = input$seed,
          fixes_file = path.expand(input$fixes_file), functions_file = fn_file)
   }

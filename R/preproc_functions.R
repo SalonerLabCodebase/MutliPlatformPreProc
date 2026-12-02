@@ -1027,16 +1027,164 @@ missing_filter <- function(mat, max_missing = 0.5) {
   list(keep = names(frac)[frac <= max_missing], frac_missing = frac)
 }
 
-#' MDS of samples coloured by a metadata column.
-plot_mds_samples <- function(mat, meta, color_col, title) {
+#' MDS of samples coloured by a metadata column. `highlight` samples (e.g.
+#' outliers about to be removed) are ringed in red.
+plot_mds_samples <- function(mat, meta, color_col, title, highlight = character(0)) {
   m <- mat[stats::complete.cases(mat), , drop = FALSE]
   m <- m[apply(m, 1, stats::sd) > 0, , drop = FALSE]
   f <- if (nzchar(color_col %||% "") && color_col %in% colnames(meta)) factor(as.character(meta[colnames(m), color_col])) else factor(rep("all", ncol(m)))
   pal <- if (identical(levels(f), c("Case", "CTL"))) c(Case = "goldenrod2", CTL = "chartreuse3") else
     setNames(grDevices::hcl.colors(max(3, nlevels(f)), "Dark 3")[seq_len(nlevels(f))], levels(f))
   cols <- pal[as.character(f)]; cols[is.na(cols)] <- "black"
-  limma::plotMDS(m, col = cols, pch = 16, main = title)
-  graphics::legend("topright", legend = names(pal), col = pal, pch = 16, cex = 0.8, bg = "white", title = color_col)
+  mds <- limma::plotMDS(m, col = cols, pch = 16, main = title)
+  leg <- names(pal); lcol <- pal; lpch <- rep(16, length(pal))
+  hl <- colnames(m) %in% highlight
+  if (any(hl)) {
+    graphics::points(mds$x[hl], mds$y[hl], pch = 1, cex = 2, lwd = 2, col = "red")
+    leg <- c(leg, "removed outlier"); lcol <- c(lcol, "red"); lpch <- c(lpch, 1)
+  }
+  graphics::legend("topright", legend = leg, col = lcol, pch = lpch, cex = 0.8, bg = "white", title = color_col)
+}
+
+#' Pre- vs post-outlier MDS of study samples, side by side. With a batch
+#' column there is a second row coloured by batch.
+plot_mds_pre_post <- function(pre_mat, post_mat, meta, outlier_ids, batch_col = "") {
+  rows <- if (nzchar(batch_col %||% "")) 2 else 1
+  op <- graphics::par(mfrow = c(rows, 2)); on.exit(graphics::par(op))
+  plot_mds_samples(pre_mat, meta, "PreProcGroup", sprintf("Pre-outlier (n = %d)", ncol(pre_mat)), highlight = outlier_ids)
+  plot_mds_samples(post_mat, meta, "PreProcGroup", sprintf("Post-outlier (n = %d)", ncol(post_mat)))
+  if (rows == 2) {
+    plot_mds_samples(pre_mat, meta, batch_col, "Pre-outlier, by batch", highlight = outlier_ids)
+    plot_mds_samples(post_mat, meta, batch_col, "Post-outlier, by batch")
+  }
+}
+
+# -----------------------------------------------------------------------------
+# MDS cluster check (post-outlier, study samples only)
+# -----------------------------------------------------------------------------
+
+#' The coordinates limma::plotMDS draws (same feature handling as the plots).
+mds_coords <- function(mat) {
+  m <- mat[stats::complete.cases(mat), , drop = FALSE]
+  m <- m[apply(m, 1, stats::sd) > 0, , drop = FALSE]
+  mds <- limma::plotMDS(m, plot = FALSE)
+  data.frame(dim1 = mds$x, dim2 = mds$y, row.names = colnames(m))
+}
+
+#' Gaussian mixture on MDS dims 1-2: one cluster vs two. Flags clustering when
+#' the best two-cluster BIC beats the best one-cluster BIC by at least `bic_min`
+#' (mclust BIC: higher is better; 10 is "very strong" evidence on the
+#' Kass-Raftery scale). Clusters are numbered by size (1 = larger).
+check_mds_clusters <- function(mat, bic_min = 10) {
+  suppressPackageStartupMessages(library(mclust))   # Mclust needs mclust attached
+  bic_min <- suppressWarnings(as.numeric(bic_min))
+  if (length(bic_min) != 1 || is.na(bic_min)) bic_min <- 10   # empty GUI box -> default
+  xy <- mds_coords(mat)
+  fail <- function(msg) list(xy = xy, ok = FALSE, clustered = NA, message = msg, cluster = NULL)
+  if (nrow(xy) < 10) return(fail("fewer than 10 samples"))
+  bic <- tryCatch(mclust::mclustBIC(xy, G = 1:2, verbose = FALSE), error = function(e) NULL)
+  if (is.null(bic)) return(fail("the mixture-model fit failed"))
+  best <- apply(bic, 1, function(r) if (all(is.na(r))) NA_real_ else max(r, na.rm = TRUE))
+  gmm2 <- tryCatch(mclust::Mclust(xy, G = 2, verbose = FALSE), error = function(e) NULL)
+  if (is.null(gmm2) || anyNA(best)) return(fail("the two-cluster fit failed"))
+  cl <- gmm2$classification
+  ord <- order(-tabulate(cl, 2))                     # relabel so cluster 1 is the larger
+  cl <- match(cl, ord)
+  delta <- unname(best["2"] - best["1"])
+  list(xy = xy, ok = TRUE, bic1 = unname(best["1"]), bic2 = unname(best["2"]), delta_bic = delta,
+       bic_min = bic_min, clustered = delta >= bic_min, model = gmm2$modelName,
+       cluster = stats::setNames(cl, rownames(xy)), sizes = tabulate(cl, 2),
+       uncertainty = stats::setNames(gmm2$uncertainty, rownames(xy)))
+}
+
+#' Per-feature Welch t-test, cluster 2 vs cluster 1, to find assays that
+#' separate the clusters (diagnoseMDScluster.R). One feature with |t| far above
+#' the rest points to a single assay (often genotype-driven, e.g. CHIT1)
+#' creating the split; many modest differences point to real sample structure.
+cluster_driver_test <- function(mat, cluster) {
+  ids <- names(cluster)
+  m <- mat[, ids, drop = FALSE]
+  one <- function(x) {
+    a <- x[cluster == 1]; b <- x[cluster == 2]
+    if (sum(!is.na(a)) < 2 || sum(!is.na(b)) < 2) return(c(NA, NA, NA))
+    tt <- tryCatch(stats::t.test(b, a), error = function(e) NULL)
+    if (is.null(tt)) return(c(NA, NA, mean(b, na.rm = TRUE) - mean(a, na.rm = TRUE)))
+    c(unname(tt$statistic), tt$p.value, mean(b, na.rm = TRUE) - mean(a, na.rm = TRUE))
+  }
+  r <- t(apply(m, 1, one))
+  out <- data.frame(Feature = rownames(m), t = r[, 1], p.value = r[, 2],
+                    mean.diff.cl2.minus.cl1 = r[, 3], stringsAsFactors = FALSE)
+  out$p.adj.BH <- stats::p.adjust(out$p.value, "BH")
+  out <- out[order(-abs(out$t), na.last = TRUE), ]
+  rownames(out) <- NULL
+  out
+}
+
+#' MDS coloured by GMM cluster (always drawn; the check is obligatory).
+plot_mds_clusters <- function(cc, title = "Post-outlier MDS: cluster check") {
+  xy <- cc$xy
+  if (!isTRUE(cc$ok)) {
+    plot(xy$dim1, xy$dim2, pch = 16, col = "grey40", xlab = "MDS dim 1", ylab = "MDS dim 2",
+         main = paste0(title, "\n(check could not run: ", cc$message, ")"))
+    return(invisible())
+  }
+  pal <- c("dodgerblue3", "firebrick2")
+  col <- if (cc$clustered) pal[cc$cluster] else "grey40"
+  sub <- sprintf("BIC(2) - BIC(1) = %.1f (flag at >= %g): %s", cc$delta_bic, cc$bic_min,
+                 if (cc$clustered) sprintf("2 clusters, n = %d / %d", cc$sizes[1], cc$sizes[2]) else "one cluster")
+  plot(xy$dim1, xy$dim2, pch = 16, col = col, xlab = "MDS dim 1", ylab = "MDS dim 2", main = paste0(title, "\n", sub))
+  if (cc$clustered) graphics::legend("topright", legend = sprintf("cluster %d (n = %d)", 1:2, cc$sizes),
+                                     col = pal, pch = 16, cex = 0.8, bg = "white")
+}
+
+# -----------------------------------------------------------------------------
+# Feature histogram series (bimodal features, cluster drivers)
+# -----------------------------------------------------------------------------
+
+#' One overlaid density histogram per feature, split by `by` (a named factor
+#' over samples, e.g. group, batch or MDS cluster). `titles` adds per-feature
+#' text (e.g. the dip-test p value).
+draw_feature_hist <- function(mat, feature, by = NULL, title_extra = "", xlab = "log2 abundance") {
+  x <- mat[feature, ]
+  br <- pretty(range(x, na.rm = TRUE), 40)
+  if (is.null(by)) {
+    graphics::hist(x, breaks = br, col = "grey60", border = NA, freq = FALSE, main = paste0(feature, title_extra), xlab = xlab)
+    return(invisible())
+  }
+  by <- factor(by[colnames(mat)])
+  lv <- levels(by)
+  pal <- if (identical(lv, c("Case", "CTL"))) c(Case = "goldenrod2", CTL = "chartreuse3") else
+    stats::setNames(grDevices::hcl.colors(max(3, length(lv)), "Dark 3")[seq_along(lv)], lv)
+  fill <- grDevices::adjustcolor(pal, 0.5)
+  dens <- lapply(lv, function(l) { v <- x[by %in% l]; v <- v[!is.na(v)]
+    if (length(v) > 1) graphics::hist(v, breaks = br, plot = FALSE)$density else 0 })
+  ymax <- max(unlist(dens), na.rm = TRUE)
+  first <- TRUE
+  for (k in seq_along(lv)) {
+    v <- x[by %in% lv[k]]; v <- v[!is.na(v)]
+    if (length(v) < 2) next
+    graphics::hist(v, breaks = br, col = fill[k], border = NA, freq = FALSE, add = !first, ylim = c(0, ymax * 1.05),
+                   main = if (first) paste0(feature, title_extra) else NULL, xlab = xlab)
+    first <- FALSE
+  }
+  graphics::legend("topright", legend = lv, fill = fill, bty = "n", cex = 0.8)
+}
+
+#' Write every feature to a multi-page PDF (6 per page) and draw the first
+#' `inline_max` in the report.
+feature_histogram_series <- function(mat, features, file, by = NULL, titles = NULL, inline_max = 6, xlab = "log2 abundance") {
+  if (!length(features)) return(invisible(0))
+  if (is.null(titles)) titles <- stats::setNames(rep("", length(features)), features)
+  draw_pages <- function(fs) {
+    for (i in seq(1, length(fs), by = 6)) {
+      op <- graphics::par(mfrow = c(2, 3)); on.exit(graphics::par(op), add = TRUE)
+      for (f in fs[i:min(i + 5, length(fs))]) draw_feature_hist(mat, f, by, titles[[f]], xlab)
+    }
+  }
+  grDevices::pdf(file, width = 11, height = 7)
+  tryCatch(draw_pages(features), finally = grDevices::dev.off())
+  draw_pages(head(features, inline_max))
+  invisible(length(features))
 }
 
 #' One row per input feature: annotation, medians, missingness, bimodal test.
@@ -1056,4 +1204,79 @@ build_master_qc_harmonized <- function(featData, mat, meta, miss_res, bimodal_tb
   }
   q$`QC Status` <- pass_fail(q$`Missingness Flag` %in% "Fail" | (q$`Bimodal Flag` %||% FALSE) %in% "Fail")
   q
+}
+
+# -----------------------------------------------------------------------------
+# Report sections shared by preproc_report.Rmd and harmonized_report.Rmd
+# -----------------------------------------------------------------------------
+
+#' Obligatory MDS cluster check on the post-outlier matrix AFTER bimodal (and,
+#' in harmonized runs, missingness) removal, i.e. the matrix carried into
+#' regression. If two clusters are found: cross-tabs, per-feature t-tests and
+#' driver histograms. Returns everything for the write chunk; prints the report
+#' text and draws the figures.
+run_cluster_check <- function(mat, meta, bic_min, qc_dir,
+                              crosstab_cols = "PreProcGroup", n_top = 15, n_hist = 6) {
+  cc <- check_mds_clusters(mat, bic_min)
+  out <- list(cc = cc, drivers = NULL, warning = NULL)
+  if (!isTRUE(cc$ok)) {
+    out$warning <- paste("The MDS cluster check could not run:", cc$message)
+    warning(out$warning)
+    qc_figure("MDS_cluster_check", function() plot_mds_clusters(cc), qc_dir)
+    return(out)
+  }
+  cat(sprintf("Gaussian mixture on post-outlier MDS dims 1-2 (%d samples, %d assays after bimodal removal): best BIC with 1 cluster = %.1f, with 2 clusters = %.1f\n",
+              nrow(cc$xy), nrow(mat), cc$bic1, cc$bic2))
+  cat(sprintf("Difference = %.1f; two clusters are flagged at >= %g. Result: %s\n", cc$delta_bic, cc$bic_min,
+              if (cc$clustered) sprintf("TWO CLUSTERS (n = %d and %d; model %s)", cc$sizes[1], cc$sizes[2], cc$model) else "one cluster"))
+  qc_figure("MDS_cluster_check", function() plot_mds_clusters(cc), qc_dir)
+  if (!cc$clustered) return(out)
+
+  cl <- cc$cluster
+  for (col in intersect(crosstab_cols, colnames(meta))) {
+    cat("\nCluster by", col, ":\n")
+    print(table(cluster = cl, stats::setNames(as.character(meta[names(cl), col]), NULL), useNA = "ifany"))
+  }
+  cat("(A split that lines up with CTL/Case is expected biology; one that lines up with batch, plate or neither needs a look.)\n")
+  drv <- cluster_driver_test(mat, cl)
+  out$drivers <- drv
+  top <- utils::head(drv, n_top)
+  op <- options(width = 160); on.exit(options(op), add = TRUE)
+  cat(sprintf("\nAssays separating the clusters (Welch t, cluster 2 vs 1; top %d of %d):\n", nrow(top), nrow(drv)))
+  print(transform(top, t = round(t, 2), p.value = signif(p.value, 3), p.adj.BH = signif(p.adj.BH, 3),
+                  mean.diff.cl2.minus.cl1 = round(mean.diff.cl2.minus.cl1, 3)), row.names = FALSE)
+  ratio <- abs(drv$t[1]) / abs(drv$t[2])
+  dominant <- is.finite(ratio) && ratio >= 3
+  cat(if (dominant) sprintf("\n%s has |t| %.1f times the next assay: one assay is likely driving the split. It passed the bimodal test, so check its histogram (below) for a genotype or deficiency pattern (e.g. CHIT1) and consider removing it with a dataset-fixes script.\n", drv$Feature[1], ratio)
+      else sprintf("\nNo single dominant assay (top |t| is %.1f times the next): the split looks like broader sample structure (biology, sample handling or batch).\n", ratio))
+  out$warning <- sprintf("Post-outlier MDS (after bimodal removal) has two clusters (BIC difference %.1f; n = %d / %d). Top separating assay: %s (t = %.1f, %.1fx the next).",
+                         cc$delta_bic, cc$sizes[1], cc$sizes[2], drv$Feature[1], drv$t[1], ratio)
+  warning(out$warning)
+
+  hf <- utils::head(drv$Feature[!is.na(drv$t)], n_hist)
+  feature_histogram_series(mat, hf, file.path(qc_dir, "cluster_driver_histograms.pdf"),
+                           by = stats::setNames(paste("cluster", cl), names(cl)),
+                           titles = stats::setNames(sprintf("\nt = %.1f", drv$t[match(hf, drv$Feature)]), hf))
+  cat("\nThe clusters carry into regression; the pipeline continues.\n")
+  out
+}
+
+#' Histograms of every feature flagged bimodal (PDF series + first 6 inline).
+bimodal_histograms <- function(mat, bimodal_tbl, qc_dir, by = NULL) {
+  b <- bimodal_tbl[bimodal_tbl$Bimodal %in% TRUE, ]
+  if (!nrow(b)) { cat("No features flagged bimodal; no histograms.\n"); return(invisible(0)) }
+  titles <- stats::setNames(sprintf("\ndip p %s, GMM G = %d", ifelse(b$DipPValue < 0.001, "< 0.001", paste("=", signif(b$DipPValue, 2))), as.integer(b$GMMComponents)), b$Variable)
+  f <- file.path(qc_dir, "bimodal_feature_histograms.pdf")
+  cat(sprintf("%d bimodal features; all histograms are in %s (first %d shown).\n", nrow(b), f, min(6, nrow(b))))
+  feature_histogram_series(mat, b$Variable, f, by = by, titles = titles)
+}
+
+#' -pre-proc/mds_cluster_check.csv (always) and cluster_driver_ttests.csv (if clustered).
+write_cluster_outputs <- function(clus, run_dir) {
+  cc <- clus$cc
+  xy <- cc$xy
+  xy$cluster <- if (isTRUE(cc$clustered)) cc$cluster[rownames(xy)] else NA
+  xy$uncertainty <- if (isTRUE(cc$ok)) cc$uncertainty[rownames(xy)] else NA
+  utils::write.csv(cbind(sample = rownames(xy), xy), file.path(run_dir, "-pre-proc", "mds_cluster_check.csv"), row.names = FALSE)
+  if (!is.null(clus$drivers)) utils::write.csv(clus$drivers, file.path(run_dir, "-pre-proc", "cluster_driver_ttests.csv"), row.names = FALSE)
 }

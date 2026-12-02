@@ -21,6 +21,7 @@ The app has two input modes:
 - [Dataset-fixes scripts](#dataset-fixes-scripts)
 - [Input files](#input-files)
 - [What the pipeline does](#what-the-pipeline-does)
+- [QC checks in every run](#qc-checks-in-every-run)
 - [Settings reference](#settings-reference)
 - [Outputs](#outputs)
 - [Troubleshooting](#troubleshooting)
@@ -32,7 +33,7 @@ The app has two input modes:
 
 1. Clone or download this repository:
    ```bash
-   git clone <[REPO_URL](https://github.com/SalonerLabCodebase/MutliPlatformPreProc)>
+   git clone https://github.com/SalonerLabCodebase/MutliPlatformPreProc.git
    ```
 2. Open R (version 4.0 or later) or RStudio.
 3. Start the app (see [Quick start](#quick-start)). **The first time it starts, the app installs any missing packages**, from CRAN and Bioconductor:
@@ -202,7 +203,7 @@ Set **Matrix scale** to say whether the matrix is **log2** (TAMPOR output, NPQ, 
 ### Single cohort (`templates/preproc_report.Rmd`)
 
 1. **Load** the traits and the raw expression file, then **apply the dataset-fixes script**.
-2. **Build a common dataset**: a assays x wells matrix with well types (sample, buffer/negative control, calibrator/plate control, QC/sample control) and assay annotation. Values are linear for SomaScan (RFU) and OLink (2^NPX), and log2 NPQ for NULISA. OLink control assays are removed. SomaScan symbols that are listed as `None` are repaired, where possible.
+2. **Build a common dataset**: an assays x wells matrix with well types (sample, buffer/negative control, calibrator/plate control, QC/sample control) and assay annotation. Values are linear for SomaScan (RFU) and OLink (2^NPX), and log2 NPQ for NULISA. OLink control assays are removed. SomaScan symbols that are listed as `None` are repaired, where possible.
 3. **Match samples to traits** and assign the pre-processing groups (CTL / Case). The run stops if there are fewer than 3 controls.
 4. **Reference statistics and LOD**:
    - SomaScan: buffer median + 3 SD (RFU), plus the SomaLogic S:N groups
@@ -210,15 +211,16 @@ Set **Matrix scale** to say whether the matrix is **log2** (TAMPOR output, NPQ, 
    - NULISA: the vendor's per-well `targetLOD_NPQ`
 5. **Log2 transform** the study samples.
 6. **Remove sample outliers** by network connectivity, optionally adding the distance/PC screen.
-7. **Remove bimodal assays**: dip test p < 0.05 *and* a 2-component Gaussian mixture.
-8. *Optional:* **regress out plate**, with the CTL/Case difference protected.
-9. **Covariates**: PC1 of the controls, projected onto all samples; for CSF, a blood eigenprotein; age and sex if chosen. A covariate that doesn't vary among the controls is dropped.
-10. **Control-only bootstrap regression**: per-assay `lm` in the controls, using the median coefficient over the bootstrap resamples. The fitted effects are then removed from all samples.
-11. **Assay filters**:
+7. **Remove bimodal assays**: dip test p < 0.05 *and* a 2-component Gaussian mixture. Plot a **histogram of every flagged assay**.
+8. Plot the study samples' MDS **before and after** outlier removal, and run the **MDS cluster check** on the post-outlier samples (always run). Both use the assays left after bimodal removal; see [QC checks in every run](#qc-checks-in-every-run).
+9. *Optional:* **regress out plate**, with the CTL/Case difference protected.
+10. **Covariates**: PC1 of the controls, projected onto all samples; for CSF, a blood eigenprotein; age and sex if chosen. A covariate that doesn't vary among the controls is dropped.
+11. **Control-only bootstrap regression**: per-assay `lm` in the controls, using the median coefficient over the bootstrap resamples. The fitted effects are then removed from all samples.
+12. **Assay filters**:
     - 1-pass: at most the LOD-cutoff fraction of samples below LOD
     - 2-pass (SomaScan, OLink): 1-pass *and* S:N below the threshold in at most the same fraction of samples
-12. **Winsorize**: scaled winsorization at ±5 SD. Values beyond a bound are pulled toward it, and their order is kept.
-13. **Write the outputs.**
+13. **Winsorize**: scaled winsorization at ±5 SD. Values beyond a bound are pulled toward it, and their order is kept.
+14. **Write the outputs.**
 
 ### Harmonized (`templates/harmonized_report.Rmd`)
 
@@ -229,11 +231,45 @@ The well, LOD, signal-to-noise and 1-/2-pass steps are **skipped**, because they
 3. Resolve repeat measurements.
 4. Remove sample outliers (optional).
 5. Remove assays with too much missing data.
-6. Re-test bimodality (optional).
-7. Build the covariates.
-8. Run the control-only bootstrap regression.
-9. Winsorize.
-10. Write the outputs.
+6. Re-test bimodality (optional), with a histogram of every flagged assay.
+7. Plot the MDS before and after outlier removal (by group and by batch), and run the MDS cluster check on the post-outlier samples (always run). Both use the assays carried into regression.
+8. Build the covariates.
+9. Run the control-only bootstrap regression.
+10. Winsorize.
+11. Write the outputs.
+
+---
+
+## QC checks in every run
+
+### Pre- vs post-outlier MDS
+
+The study samples' MDS before outlier removal (left) and after it (right), side by side, coloured CTL / Case. It is drawn **after bimodal assay removal** (and, in harmonized runs, after the missing-data filter), because bimodal assays commonly drive MDS clustering; both panels use the same assays. Removed outliers are ringed in red on the left plot. In harmonized runs with a batch column, a second row shows the same plots coloured by batch.
+
+A single extreme outlier can squash the pre-outlier plot so much that structure among the other samples is hidden, so read the right-hand plot for clustering.
+
+### Bimodal assay histograms
+
+A density histogram of every assay flagged bimodal, 6 per page, with the dip-test p value and the number of mixture components in each title. The first page is shown in the report and all pages go to `QC/bimodal_feature_histograms.pdf`. Single cohort runs split each histogram CTL vs Case. Harmonized runs split it by batch (or by group, when there is no batch column), and only produce it when the bimodal re-test is on.
+
+Splitting by group shows whether a bimodal assay is a disease biomarker (one mode per group) or an artifact or genotype effect (both modes in every group).
+
+### MDS cluster check
+
+This always runs. It never stops the pipeline; it only flags.
+
+1. **The test.** A Gaussian mixture model (`mclust`) is fitted to dimensions 1 and 2 of the post-outlier MDS, which is the same set of coordinates as the right-hand pre/post plot. Bimodal assays have already been removed, so the check looks for clustering in the matrix that goes into regression. The best one-cluster model is compared with the best two-cluster model by BIC. Two clusters are flagged when BIC(2) − BIC(1) is at least the **MDS cluster check** threshold (default 10, which is "very strong" evidence on the usual Kass–Raftery scale). Only one vs two clusters is tested. The cluster-coloured MDS is drawn either way.
+2. **When two clusters are flagged**, the report shows:
+   - a highlighted warning, which is repeated in the report's *Notes*
+   - cross-tabs of cluster against group, sex and plate (single cohort) or batch (harmonized)
+   - a reminder that a split lining up with CTL / Case is expected biology, while one that lines up with batch, plate or nothing needs a look
+   - a Welch t-test of each assay, cluster 2 vs cluster 1. The top 15 are shown, with BH-adjusted p values.
+   - a one-line read-out. If the top assay's |t| is at least 3 times the next one's, a single assay is likely driving the split. That assay passed the bimodal test, so check its histogram for a genotype or deficiency pattern the test missed (for example, CHIT1 deficiency in plasma), and consider removing it with a dataset-fixes script. Otherwise the split is described as broader sample structure: biology, sample handling or batch.
+   - histograms of the top 6 separating assays, split by cluster
+   - harmonized runs with *Keep all* repeats also report how many repeated samples land in the same cluster in every measurement
+3. **Cluster labels** (1 = the larger cluster) are added to `numericMeta.PostSampOut` as `mdsCluster`.
+
+**Limitation:** the check finds one split at a time. If two independent assays each split the samples, the two-cluster model picks the stronger split, and the t-test ranks assays for that split only. Removing the named assay with a dataset-fixes script and re-running shows whether another split remains.
 
 ---
 
@@ -270,9 +306,10 @@ Covariate values that are missing are set to the mean (0 after centring), and th
 | Drop wells that failed platform sample QC | Single | On | Applies to OLink (`SampleQC` = FAIL in any block) and NULISA (`SampleQC` not "passed"). SomaScan `RowCheck` flags are reported only and are never used to drop wells. |
 | Remove sample outliers (connectivity) | Harmonized | On | Always run in single cohort mode |
 | Re-test and remove bimodal assays | Harmonized | Off | Always run in single cohort mode |
-| Maximum fraction missing per assay | Harmonized | 0.5 | assays missing in more samples than this are removed |
+| Maximum fraction missing per assay | Harmonized | 0.5 | Assays missing in more samples than this are removed |
 | Outlier cutoff | Both | 3 | A sample is an outlier when its connectivity z-score is below −cutoff. Connectivity is computed from bicor adjacency. |
 | Distance-based outlier screen | Both | Off | Also flags samples whose distance from the centroid, or whose score on any of the top 3 PCs, has a robust z > 6 |
+| MDS cluster check threshold | Both | 10 | Two MDS clusters are flagged when BIC(2 clusters) − BIC(1 cluster) is at least this. Lower it to flag weaker splits. If the box is left empty, 10 is used. |
 | Regress out plate | Single | Off | Needs at least 2 plates and no missing values in the matrix |
 | Bootstrap resamples | Both | 1000 | |
 | Cores | Both | detected cores − 1 (max 7) | Used for the bootstrap regression |
@@ -304,17 +341,24 @@ If you rerun with the same settings, the app writes to the same folder. It asks 
 ├── -cleanDat/                        # Output matrices (see below)
 ├── -traits/
 │   ├── numericMeta.PostSampOut.csv   # Sample metadata after outlier removal, + PreProcGroup, PC1score,
-│   │                                 #   bloodEigenprotein (CSF), sex.numeric, PlateID.expr (single cohort)
+│   │                                 #   bloodEigenprotein (CSF), sex.numeric, PlateID.expr (single cohort),
+│   │                                 #   mdsCluster (only when two MDS clusters were flagged)
 │   └── input_<traits file>.csv       # Copy of the input traits file (the original is never moved)
 ├── -pre-proc/
 │   ├── masterQC.csv                  # One row per assay: annotation, medians, LOD/S:N, bimodal, Pass/Fail flags
 │   ├── sample_outliers.csv
 │   ├── bimodal_test.csv              # when bimodality was tested
 │   ├── repeated_samples.csv          # harmonized mode, when repeats were found
+│   ├── mds_cluster_check.csv         # MDS coordinates per sample, cluster label (when flagged), GMM uncertainty
+│   ├── cluster_driver_ttests.csv     # when two clusters were flagged: per-assay t, p, BH p, mean difference
 │   ├── regression_coefficients.csv
 │   ├── sessionInfo.txt
 │   └── final_workspace.RData         # Every object from the report, for follow-up work
-└── QC/                               # PDF copies of every figure in the report
+└── QC/                               # PDF copies of every figure in the report, including:
+    ├── MDS_pre_vs_post_outlier.pdf
+    ├── bimodal_feature_histograms.pdf    # every assay flagged bimodal
+    ├── MDS_cluster_check.pdf
+    └── cluster_driver_histograms.pdf     # when two clusters were flagged
 ```
 
 ### cleanDat file names
@@ -346,6 +390,8 @@ For example, a SomaScan CSF run with age and sex writes 9 regression variants ×
 | "Cannot tell which sex values are male and female" | Choose the male and female values in the app. |
 | "Covariate '...' does not vary among controls" (warning) | That covariate was dropped from the regression, e.g. because all controls are the same sex. |
 | "Fewer than 2 blood markers available" (CSF) | No blood regression was done. In harmonized mode, check that the Assay IDs start with gene symbols. |
+| "Post-outlier MDS (after bimodal removal) has two clusters" (warning) | Read the *Sample MDS and cluster check* section. Check the cross-tabs first: a CTL / Case split is expected biology. If one assay dominates the t-tests, look at its histogram and decide whether to remove it (with a dataset-fixes script) and re-run. |
+| "The MDS cluster check could not run" (warning) | Fewer than 10 samples, or the mixture model could not be fitted. The rest of the run is unaffected. |
 | "It looks linear, not log2" (harmonized) | Set **Matrix scale** to **Linear**. |
 | "OlinkAnalyze is needed for the fixed-LOD option" | Run `install.packages("OlinkAnalyze")`. |
 | No File... / Folder... buttons | They only appear when you run the app in RStudio. Elsewhere, paste the full paths. |
